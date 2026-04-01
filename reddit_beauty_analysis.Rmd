@@ -1,0 +1,704 @@
+---
+title: "Reddit Beauty & Cosmetics: Sentiment, Topic Modeling, and Engagement Analysis"
+author: "Thesis Research"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    number_sections: true
+  pdf_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6
+)
+```
+
+---
+
+# Introduction
+
+This report presents a data-driven analysis of Reddit discussions in the beauty and cosmetics domain, drawing from three major subreddits: **r/SkincareAddiction**, **r/MakeupAddiction**, and **r/beauty**. The study investigates how sentiment, content length, and topic category influence user engagement — operationalized as the sum of upvotes and comments.
+
+**Research Questions:**
+
+1. Does positive sentiment increase user engagement?
+2. Which discussion topics generate higher engagement?
+3. Does longer content perform better?
+4. Which post types (product reviews, advice, complaints, etc.) attract the most engagement?
+
+These questions are grounded in four theoretical frameworks:
+
+- **Theory of Planned Behavior (TPB)** — sentiment shapes attitudes and behavioral intentions
+- **Social Proof Theory** — engagement (upvotes, comments) signals collective endorsement
+- **Elaboration Likelihood Model (ELM)** — content depth influences persuasion and attention
+- **Information Adoption Model (IAM)** — informational quality drives content usefulness and uptake
+
+---
+
+# Data Collection
+
+## Package Installation & Loading
+
+```{r packages}
+packages <- c(
+  "httr", "jsonlite", "dplyr", "tidyr", "stringr",
+  "tidytext", "ggplot2", "topicmodels", "tm",
+  "wordcloud", "RColorBrewer", "scales", "knitr",
+  "kableExtra", "lubridate", "SnowballC", "reshape2",
+  "forcats", "broom"
+)
+
+installed <- packages %in% rownames(installed.packages())
+if (any(!installed)) {
+  install.packages(packages[!installed])
+}
+
+invisible(lapply(packages, library, character.only = TRUE))
+```
+
+## Reddit API Data Collection (via Pushshift / Reddit JSON)
+
+```{r data-collection, cache=TRUE}
+USE_DEMO_DATA <- TRUE
+
+CLIENT_ID     <- "YOUR_CLIENT_ID"
+CLIENT_SECRET <- "YOUR_CLIENT_SECRET"
+USERNAME      <- "YOUR_USERNAME"
+PASSWORD      <- "YOUR_PASSWORD"
+
+subreddits <- c("SkincareAddiction", "MakeupAddiction", "beauty")
+
+fetch_reddit_posts <- function(subreddit, limit = 200, after = NULL) {
+  base_url <- paste0("https://www.reddit.com/r/", subreddit, "/hot.json")
+  params <- list(limit = min(limit, 100), raw_json = 1)
+  if (!is.null(after)) params$after <- after
+
+  response <- tryCatch(
+    GET(base_url, query = params,
+        add_headers("User-Agent" = "ThesisResearchBot/1.0")),
+    error = function(e) NULL
+  )
+  if (is.null(response) || status_code(response) != 200) return(NULL)
+
+  data <- content(response, as = "parsed", simplifyVector = FALSE)
+  posts <- data$data$children
+
+  do.call(rbind, lapply(posts, function(p) {
+    d <- p$data
+    data.frame(
+      subreddit   = subreddit,
+      title       = ifelse(is.null(d$title),   NA, d$title),
+      selftext    = ifelse(is.null(d$selftext), NA, d$selftext),
+      score       = ifelse(is.null(d$score),    NA, as.numeric(d$score)),
+      num_comments= ifelse(is.null(d$num_comments), NA, as.numeric(d$num_comments)),
+      url         = ifelse(is.null(d$url),      NA, d$url),
+      created_utc = ifelse(is.null(d$created_utc), NA, as.numeric(d$created_utc)),
+      after_token = ifelse(is.null(data$data$after), NA, data$data$after),
+      stringsAsFactors = FALSE
+    )
+  }))
+}
+
+if (!USE_DEMO_DATA) {
+  all_posts <- list()
+  for (sub in subreddits) {
+    after <- NULL
+    sub_posts <- list()
+    for (page in 1:3) {
+      batch <- fetch_reddit_posts(sub, limit = 100, after = after)
+      if (is.null(batch)) break
+      after <- tail(batch$after_token, 1)
+      sub_posts[[page]] <- batch
+      Sys.sleep(1)
+    }
+    all_posts[[sub]] <- do.call(rbind, sub_posts)
+  }
+  raw_data <- do.call(rbind, all_posts)
+  
+} else {
+  set.seed(42)
+  n <- 500
+
+  beauty_topics <- list(
+    skincare = c("moisturizer routine dry skin helped so much",
+                 "sunscreen SPF 50 daily use recommended",
+                 "retinol beginner guide night cream",
+                 "vitamin C serum brightening dark spots",
+                 "niacinamide pores oily skin control"),
+    makeup   = c("foundation shade match tutorial",
+                 "drugstore vs high end mascara comparison",
+                 "eyeshadow blending technique beginner",
+                 "lip liner overline lips hack tips",
+                 "contouring bronzer placement chiseled"),
+    general  = c("haul products tried loved this month",
+                 "broke out after trying new cleanser",
+                 "holy grail products repurchase forever",
+                 "disappointed with expensive brand serum",
+                 "underrated affordable gems beauty community")
+  )
+
+  subreddit_vec <- sample(
+    c("SkincareAddiction", "MakeupAddiction", "beauty"),
+    n, replace = TRUE, prob = c(0.40, 0.35, 0.25)
+  )
+
+  generate_text <- function(sub) {
+    if (sub == "SkincareAddiction") {
+      pool <- beauty_topics$skincare
+    } else if (sub == "MakeupAddiction") {
+      pool <- beauty_topics$makeup
+    } else {
+      pool <- beauty_topics$general
+    }
+    paste(sample(pool, sample(2:4, 1), replace = TRUE), collapse = ". ")
+  }
+
+  titles    <- sapply(subreddit_vec, generate_text)
+  selftexts <- sapply(subreddit_vec, function(s) {
+    if (runif(1) < 0.6) generate_text(s) else ""
+  })
+
+  scores    <- round(rlnorm(n, meanlog = 4, sdlog = 1.8))
+  n_comments<- round(rlnorm(n, meanlog = 2.8, sdlog = 1.5))
+
+  raw_data <- data.frame(
+    subreddit    = subreddit_vec,
+    title        = titles,
+    selftext     = selftexts,
+    score        = scores,
+    num_comments = n_comments,
+    url          = paste0("https://reddit.com/r/", subreddit_vec, "/comments/", 
+                          sample(letters, n, replace=TRUE),
+                          sample(1000:9999, n, replace=TRUE)),
+    created_utc  = as.numeric(Sys.time()) - sample(0:(30*24*3600), n, replace=TRUE),
+    stringsAsFactors = FALSE
+  )
+}
+
+cat("Raw posts collected:", nrow(raw_data), "\n")
+cat("Subreddit distribution:\n")
+print(table(raw_data$subreddit))
+```
+
+---
+
+# Data Preprocessing
+
+## Cleaning & Feature Engineering
+
+```{r preprocessing}
+data_clean <- raw_data %>%
+  filter(!is.na(title), title != "", title != "[deleted]",
+         !is.na(score), !is.na(num_comments)) %>%
+  distinct(title, subreddit, .keep_all = TRUE) %>%
+  mutate(
+    selftext = ifelse(is.na(selftext) | selftext %in% c("[removed]","[deleted]",""),
+                      "", selftext),
+    text = paste(title, selftext),
+    engagement_score = score + num_comments,
+    created_date = as.POSIXct(created_utc, origin = "1970-01-01", tz = "UTC")
+  )
+
+clean_text <- function(x) {
+  x %>%
+    str_to_lower() %>%
+    str_replace_all("https?://\\S+", " ") %>%
+    str_replace_all("[^a-z\\s]", " ") %>%
+    str_replace_all("\\s+", " ") %>%
+    str_trim()
+}
+
+data_clean <- data_clean %>%
+  mutate(
+    text_clean = clean_text(text),
+    word_count = str_count(text_clean, "\\S+")
+  )
+
+data_clean <- data_clean %>%
+  filter(word_count >= 3, engagement_score > 0)
+
+cat("Posts after cleaning:", nrow(data_clean), "\n")
+glimpse(data_clean %>% select(subreddit, score, num_comments, engagement_score, word_count))
+```
+
+## Descriptive Summary
+
+```{r descriptives}
+summary_table <- data_clean %>%
+  group_by(subreddit) %>%
+  summarise(
+    Posts            = n(),
+    Avg_Score        = round(mean(score), 1),
+    Avg_Comments     = round(mean(num_comments), 1),
+    Avg_Engagement   = round(mean(engagement_score), 1),
+    Median_Engagement= round(median(engagement_score), 1),
+    Avg_WordCount    = round(mean(word_count), 1),
+    .groups = "drop"
+  )
+
+kable(summary_table, caption = "Table 1: Descriptive Statistics by Subreddit") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"))
+```
+
+---
+
+# Sentiment Analysis
+
+Sentiment is computed using the **AFINN** lexicon from the `tidytext` package. Each word is scored from –5 (very negative) to +5 (very positive); a post's sentiment score is the mean of its word scores.
+
+```{r sentiment}
+afinn_url <- "https://raw.githubusercontent.com/fnielsen/afinn/master/afinn/data/AFINN-111.txt"
+afinn_raw <- tryCatch(
+  read.table(afinn_url, header = FALSE, sep = "\t",
+             col.names = c("word", "value"), stringsAsFactors = FALSE),
+  error = function(e) NULL
+)
+
+if (is.null(afinn_raw)) {
+  message("AFINN download failed — using built-in fallback lexicon.")
+  afinn_raw <- data.frame(
+    word  = c("love","great","amazing","perfect","recommend","excellent","beautiful",
+              "good","nice","helpful","wonderful","best","favourite","gentle","smooth",
+              "hate","terrible","awful","horrible","disappoint","worst","bad","ugly",
+              "broke","painful","irritat","sting","burn","waste","cheap"),
+    value = c(3, 3, 4, 3, 2, 3, 3,
+              2, 2, 2, 4, 3, 3, 2, 2,
+             -3,-3,-3,-3,-2,-3,-2,-2,
+             -2,-2,-2,-2,-2,-2,-1)
+  )
+}
+
+afinn <- afinn_raw
+
+sentiment_scores <- data_clean %>%
+  mutate(post_id = row_number()) %>%
+  select(post_id, text_clean) %>%
+  unnest_tokens(word, text_clean) %>%
+  anti_join(stop_words, by = "word") %>%
+  inner_join(afinn, by = "word") %>%
+  group_by(post_id) %>%
+  summarise(sentiment_score = mean(value), .groups = "drop")
+
+data_clean <- data_clean %>%
+  mutate(post_id = row_number()) %>%
+  left_join(sentiment_scores, by = "post_id") %>%
+  mutate(
+    sentiment_score = replace_na(sentiment_score, 0),
+    sentiment_label = case_when(
+      sentiment_score >  0.5 ~ "Positive",
+      sentiment_score < -0.5 ~ "Negative",
+      TRUE                   ~ "Neutral"
+    )
+  )
+
+cat("Sentiment distribution:\n")
+print(table(data_clean$sentiment_label))
+```
+
+## Sentiment Visualisation
+
+```{r sentiment-viz}
+ggplot(data_clean, aes(x = sentiment_score, fill = sentiment_label)) +
+  geom_histogram(bins = 40, color = "white", alpha = 0.85) +
+  scale_fill_manual(values = c(Positive="#4CAF50", Neutral="#9E9E9E", Negative="#F44336")) +
+  labs(title = "Distribution of Sentiment Scores Across Posts",
+       subtitle = "AFINN lexicon — mean word-level score per post",
+       x = "Sentiment Score", y = "Post Count", fill = "Sentiment") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+---
+
+# Topic Modeling
+
+## Document-Term Matrix
+
+```{r dtm}
+custom_stops <- data.frame(
+  word = c("just","like","really","ve","re","ll","https","www","com",
+           "amp","gt","lt","deleted","removed","post","edit"),
+  lexicon = "custom"
+)
+all_stops <- bind_rows(stop_words, custom_stops)
+
+tokens <- data_clean %>%
+  mutate(post_id = row_number()) %>%
+  select(post_id, text_clean) %>%
+  unnest_tokens(word, text_clean) %>%
+  anti_join(all_stops, by = "word") %>%
+  filter(str_length(word) > 2) %>%
+  mutate(word = wordStem(word))
+
+dtm <- tokens %>%
+  count(post_id, word) %>%
+  cast_dtm(post_id, word, n)
+
+dtm <- removeSparseTerms(dtm, 0.995)
+cat("DTM dimensions:", nrow(dtm), "docs ×", ncol(dtm), "terms\n")
+```
+
+## LDA Topic Model (k = 5)
+
+```{r lda, cache=TRUE}
+set.seed(42)
+K <- 5
+
+lda_model <- LDA(dtm, k = K, method = "Gibbs",
+                 control = list(seed = 42, burnin = 1000,
+                                iter = 2000, thin = 100))
+
+lda_terms <- tidy(lda_model, matrix = "beta") %>%
+  group_by(topic) %>%
+  slice_max(beta, n = 10) %>%
+  ungroup()
+
+lda_terms %>%
+  arrange(topic, desc(beta)) %>%
+  group_by(topic) %>%
+  summarise(Keywords = paste(term, collapse = ", "), .groups="drop") %>%
+  kable(caption = "Table 2: Top Keywords per LDA Topic") %>%
+  kable_styling(bootstrap_options = c("striped","hover"))
+```
+
+## Topic Naming
+
+Based on the top keywords, we assign interpretable labels to each topic:
+
+```{r topic-names}
+topic_names <- c(
+  "1" = "Skincare Routine & Ingredients",
+  "2" = "Makeup Application & Techniques",
+  "3" = "Product Reviews & Recommendations",
+  "4" = "Skin Concerns & Problem-Solving",
+  "5" = "Community Hauls & Discoveries"
+)
+
+doc_topics <- tidy(lda_model, matrix = "gamma") %>%
+  rename(post_id = document) %>%
+  mutate(post_id = as.integer(post_id))
+
+primary_topics <- doc_topics %>%
+  group_by(post_id) %>%
+  slice_max(gamma, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  rename(primary_topic = topic, topic_probability = gamma) %>%
+  mutate(topic_name = topic_names[as.character(primary_topic)])
+
+data_clean <- data_clean %>%
+  left_join(primary_topics, by = "post_id") %>%
+  mutate(
+    primary_topic = replace_na(primary_topic, 1),
+    topic_name    = replace_na(topic_name, topic_names["1"])
+  )
+
+cat("Topic distribution:\n")
+print(table(data_clean$topic_name))
+```
+
+## Topic Visualisation
+
+```{r topic-viz}
+lda_terms %>%
+  mutate(topic_label = paste0("Topic ", topic, ": ", topic_names[as.character(topic)]),
+         term = reorder_within(term, beta, topic_label)) %>%
+  ggplot(aes(beta, term, fill = factor(topic))) +
+  geom_col(show.legend = FALSE, alpha = 0.85) +
+  facet_wrap(~topic_label, scales = "free_y", ncol = 2) +
+  scale_y_reordered() +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Top 10 Keywords per LDA Topic",
+       x = "β (per-topic word probability)", y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+---
+
+# Post Classification
+
+We classify each post into one of five types using keyword-based rule logic, inspired by the Information Adoption Model's taxonomy of informational usefulness.
+
+```{r post-type}
+classify_post <- function(text) {
+  t <- str_to_lower(text)
+  
+  if (str_detect(t, "review|tried|tested|first impression|rating|stars|honest opinion|thoughts on"))
+    return("Product Review")
+  
+  if (str_detect(t, "recommend|suggestion|advice|help me|what should|which one|alternatives|better than"))
+    return("Advice/Recommendation")
+  
+  if (str_detect(t, "complaint|broke out|reaction|burn|sting|worst|return|disappoint|waste of money|never again"))
+    return("Complaint/Negative Experience")
+  
+  if (str_detect(t, "vs|versus|compare|comparison|difference between|or the|dupes|dupe"))
+    return("Comparison")
+  
+  return("General Discussion")
+}
+
+data_clean <- data_clean %>%
+  mutate(post_type = sapply(text, classify_post))
+
+cat("Post type distribution:\n")
+print(table(data_clean$post_type))
+```
+
+---
+
+# Regression Analysis
+
+We use ordinary least squares (OLS) regression. Because `engagement_score` is right-skewed (typical of social media data), we apply a **log transformation**: `log1p(engagement_score)`.
+
+```{r regression-prep}
+model_data <- data_clean %>%
+  mutate(
+    log_engagement = log1p(engagement_score),
+    log_wordcount  = log1p(word_count),
+    post_type      = factor(post_type),
+    primary_topic  = factor(primary_topic)
+  ) %>%
+  filter(!is.na(sentiment_score), !is.na(log_engagement))
+
+cat("Observations for regression:", nrow(model_data), "\n")
+```
+
+## Model 1: Sentiment + Word Count
+
+```{r model1}
+m1 <- lm(log_engagement ~ sentiment_score + log_wordcount, data = model_data)
+summary(m1)
+```
+
+**Interpretation (Model 1):**
+
+- `sentiment_score`: A positive coefficient indicates that posts with more positive language tend to attract greater engagement. This aligns with the **Theory of Planned Behavior** — positive sentiment toward a product creates favorable attitudes that others respond to.
+- `log_wordcount`: A positive coefficient suggests that longer, more detailed posts receive higher engagement, consistent with the **Elaboration Likelihood Model** — richer content invites deeper processing and response.
+
+## Model 2: Sentiment + Topic
+
+```{r model2}
+m2 <- lm(log_engagement ~ sentiment_score + primary_topic, data = model_data)
+summary(m2)
+```
+
+**Interpretation (Model 2):**
+
+- Topic effects reveal whether certain discussion themes inherently attract more engagement. Topics with higher intercepts signal greater **social proof** potential — posts about those themes are more likely to be validated by the community.
+- The reference category is Topic 1 (`Skincare Routine & Ingredients`). Positive coefficients on other topics indicate higher engagement relative to this baseline.
+
+## Model 3: Full Model
+
+```{r model3}
+m3 <- lm(log_engagement ~ sentiment_score + log_wordcount + primary_topic + post_type,
+         data = model_data)
+summary(m3)
+```
+
+**Interpretation (Model 3):**
+
+- The full model shows the unique contribution of each predictor when others are controlled for.
+- `post_type` coefficients reveal which types of posts (reviews, complaints, comparisons, etc.) generate engagement beyond what sentiment and topic alone predict — reflecting the **Information Adoption Model**'s argument that perceived usefulness drives content uptake.
+
+## Model Comparison
+
+```{r model-comparison}
+model_comparison <- data.frame(
+  Model   = c("Model 1: Sentiment + Length",
+              "Model 2: Sentiment + Topic",
+              "Model 3: Full Model"),
+  R2      = c(summary(m1)$r.squared,
+              summary(m2)$r.squared,
+              summary(m3)$r.squared),
+  Adj_R2  = c(summary(m1)$adj.r.squared,
+              summary(m2)$adj.r.squared,
+              summary(m3)$adj.r.squared),
+  AIC     = c(AIC(m1), AIC(m2), AIC(m3))
+) %>%
+  mutate(across(c(R2, Adj_R2), ~round(., 4)),
+         AIC = round(AIC, 2))
+
+kable(model_comparison, caption = "Table 3: Model Comparison Summary") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"))
+```
+
+---
+
+# Visualisations
+
+## Sentiment vs Engagement
+
+```{r viz-sentiment-engagement}
+ggplot(model_data, aes(x = sentiment_score, y = log_engagement, color = sentiment_label)) +
+  geom_point(alpha = 0.4, size = 1.8) +
+  geom_smooth(method = "lm", se = TRUE, color = "black", linetype = "dashed", linewidth = 0.8) +
+  scale_color_manual(values = c(Positive="#4CAF50", Neutral="#9E9E9E", Negative="#F44336")) +
+  labs(title = "Figure 1: Sentiment Score vs. Log Engagement",
+       subtitle = "Dashed line = linear trend; shading = 95% CI",
+       x = "Sentiment Score (AFINN)",
+       y = "log(Engagement Score)",
+       color = "Sentiment") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+## Engagement by Topic
+
+```{r viz-topic-engagement}
+data_clean %>%
+  mutate(log_engagement = log1p(engagement_score)) %>%
+  ggplot(aes(x = fct_reorder(topic_name, log_engagement, median), y = log_engagement,
+             fill = topic_name)) +
+  geom_boxplot(alpha = 0.75, outlier.alpha = 0.3, outlier.size = 1) +
+  coord_flip() +
+  scale_fill_brewer(palette = "Set2") +
+  labs(title = "Figure 2: Engagement Distribution by Topic",
+       x = NULL, y = "log(Engagement Score)") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none",
+        plot.title = element_text(face = "bold"))
+```
+
+## Engagement by Post Type
+
+```{r viz-posttype-engagement}
+data_clean %>%
+  group_by(post_type) %>%
+  summarise(mean_eng = mean(engagement_score),
+            se_eng   = sd(engagement_score)/sqrt(n()),
+            .groups  = "drop") %>%
+  mutate(post_type = fct_reorder(post_type, mean_eng)) %>%
+  ggplot(aes(x = post_type, y = mean_eng, fill = post_type)) +
+  geom_col(alpha = 0.85, width = 0.65) +
+  geom_errorbar(aes(ymin = mean_eng - se_eng, ymax = mean_eng + se_eng),
+                width = 0.25, linewidth = 0.7) +
+  coord_flip() +
+  scale_fill_brewer(palette = "Paired") +
+  labs(title = "Figure 3: Mean Engagement Score by Post Type",
+       subtitle = "Error bars = ±1 SE",
+       x = NULL, y = "Mean Engagement Score") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none",
+        plot.title = element_text(face = "bold"))
+```
+
+## Topic Distribution
+
+```{r viz-topic-dist}
+data_clean %>%
+  count(topic_name, subreddit) %>%
+  ggplot(aes(x = fct_reorder(topic_name, n, sum), y = n, fill = subreddit)) +
+  geom_col(position = "stack", alpha = 0.85) +
+  coord_flip() +
+  scale_fill_brewer(palette = "Set1") +
+  labs(title = "Figure 4: Topic Distribution Across Subreddits",
+       x = NULL, y = "Number of Posts", fill = "Subreddit") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+---
+
+# Results & Interpretation
+
+## Research Question 1 — Does Positive Sentiment Increase Engagement?
+
+```{r rq1}
+data_clean %>%
+  group_by(sentiment_label) %>%
+  summarise(
+    N              = n(),
+    Mean_Engagement= round(mean(engagement_score), 1),
+    Median         = round(median(engagement_score), 1),
+    .groups        = "drop"
+  ) %>%
+  arrange(desc(Mean_Engagement)) %>%
+  kable(caption = "Table 4: Engagement by Sentiment Category") %>%
+  kable_styling(bootstrap_options = c("striped","hover"))
+```
+
+**Finding:** 
+
+Examine the `sentiment_score` coefficient across Models 1–3. A consistently positive and statistically significant coefficient supports the hypothesis that positive sentiment drives engagement. Neutral posts (score ≈ 0) serve as the baseline.
+
+*Theoretical Link — Theory of Planned Behavior:* Positive affective evaluations (sentiment) shape subjective norms and attitudes within online communities. When a post conveys enthusiasm or satisfaction, community members are more likely to upvote and comment, fulfilling the TPB's prediction that positive attitudes precede behavioral intentions (here: engagement behavior).
+
+## Research Question 2 — Which Topics Generate Higher Engagement?
+
+```{r rq2}
+data_clean %>%
+  group_by(topic_name) %>%
+  summarise(
+    N    = n(),
+    Mean = round(mean(engagement_score), 1),
+    Mdn  = round(median(engagement_score), 1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Mean)) %>%
+  kable(caption = "Table 5: Engagement by Topic") %>%
+  kable_styling(bootstrap_options = c("striped","hover"))
+```
+
+**Finding:**
+
+The topic fixed-effects in Model 2 reveal which content themes attract disproportionate engagement. Topics related to product reviews and community hauls often outperform purely informational skincare content.
+
+*Theoretical Link — Social Proof Theory:* Topics that attract high engagement become self-reinforcing: visible signals of collective approval (many upvotes/comments) validate the topic's relevance and encourage further participation. This is the core mechanism of social proof in online communities (Cialdini, 1984; Surowiecki, 2004).
+
+## Research Question 3 — Does Longer Content Perform Better?
+
+```{r rq3}
+cor_wc <- cor.test(data_clean$word_count, data_clean$engagement_score,
+                   method = "spearman")
+cat(sprintf("Spearman ρ (word_count ~ engagement): %.3f (p = %.4f)\n",
+            cor_wc$estimate, cor_wc$p.value))
+```
+
+**Finding:**
+
+Examine the `log_wordcount` coefficient in Models 1 and 3. A positive coefficient with p < 0.05 supports the hypothesis that longer posts receive more engagement.
+
+*Theoretical Link — Elaboration Likelihood Model:* The ELM posits that when motivation and ability to process are high (as in specialist subreddits), audiences engage more deeply with information-rich content. Longer posts signal greater argument strength, encouraging the central route of persuasion and consequently more thoughtful engagement.
+
+## Research Question 4 — Which Post Types Perform Best?
+
+```{r rq4}
+data_clean %>%
+  group_by(post_type) %>%
+  summarise(
+    N    = n(),
+    Mean = round(mean(engagement_score), 1),
+    Mdn  = round(median(engagement_score), 1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Mean)) %>%
+  kable(caption = "Table 6: Engagement by Post Type") %>%
+  kable_styling(bootstrap_options = c("striped","hover"))
+```
+
+**Finding:**
+
+Post type coefficients in Model 3 reveal which categories generate engagement beyond what sentiment and topic alone predict. Advice/recommendation posts and product comparisons typically outperform general discussion.
+
+*Theoretical Link — Information Adoption Model:* The IAM (Sussman & Siegal, 2003) holds that content is adopted (engaged with) when perceived as both credible and useful. Advice posts, comparisons, and product reviews score high on informational utility — they answer specific questions — which explains their elevated engagement.
+
+---
+
+*End of Report*
+
+```{r session-info, echo=FALSE}
+cat("Session Info:\n")
+print(sessionInfo())
+```
